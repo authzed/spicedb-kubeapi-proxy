@@ -471,6 +471,12 @@ func (rf *WatchResponseFilterer) FilterResp(resp *http.Response) error {
 		return fmt.Errorf("no info")
 	}
 
+	// Upstream errors are a single status rather than a stream of events, and the kind
+	// can't be resolved for types that don't exist.
+	if resp.StatusCode >= 400 && resp.StatusCode <= 599 {
+		return nil
+	}
+
 	gvk, err := rf.restMapper.KindFor(schema.GroupVersionResource{
 		Group:    info.APIGroup,
 		Version:  info.APIVersion,
@@ -518,10 +524,8 @@ func (rf *WatchResponseFilterer) filterWatch(resp *http.Response, recognized boo
 		events := make(chan decodedWatchEvent)
 		done := make(chan struct{})
 
-		// Create frame capturing reader
-		capturingReader := newFrameCapturingReader(originalRespBody)
 		defer func() {
-			if err := capturingReader.Close(); err != nil {
+			if err := originalRespBody.Close(); err != nil {
 				klog.V(3).ErrorS(err, "error closing reader")
 			}
 		}()
@@ -530,14 +534,15 @@ func (rf *WatchResponseFilterer) filterWatch(resp *http.Response, recognized boo
 		go func() {
 			<-resp.Request.Context().Done()
 			klog.V(3).InfoS("context canceled, closing watch filtering")
-			if err := capturingReader.Close(); err != nil {
+			if err := originalRespBody.Close(); err != nil {
 				klog.V(3).ErrorS(err, "error closing reader")
 			}
 			close(done)
 			klog.V(4).InfoS("done closing")
 		}()
 
-		eventDecoder := streaming.NewDecoder(framer.NewFrameReader(capturingReader), streamingSerializer)
+		capturingReader := &frameCapturingReader{ReadCloser: framer.NewFrameReader(originalRespBody)}
+		eventDecoder := streaming.NewDecoder(capturingReader, streamingSerializer)
 		defer func() {
 			if err := eventDecoder.Close(); err != nil {
 				klog.V(3).ErrorS(err, "error closing event decoder")
@@ -565,19 +570,29 @@ func (rf *WatchResponseFilterer) filterWatch(resp *http.Response, recognized boo
 				default:
 				}
 
-				// Start capturing bytes for this frame
-				capturingReader.startCapture()
-
 				var watchEvent metav1.WatchEvent
 				obj, gvk, err := eventDecoder.Decode(nil, &watchEvent)
 
-				// Finish capturing and get the raw bytes for this frame
-				rawBytes := capturingReader.finishCapture()
+				frame := capturingReader.takeFrame()
 
 				if err != nil {
-					klog.V(3).ErrorS(err, "decode error for watch event", "captured_bytes", len(rawBytes))
+					klog.V(3).ErrorS(err, "decode error for watch event", "captured_bytes", len(frame))
+					// Don't continue: the rest of a failed frame would be captured with the next one
 					return
 				}
+
+				if mediaType == runtime.ContentTypeJSON {
+					// JSON frames are newline-delimited, which the framer leaves to the encoder
+					frame = append(frame, '\n')
+				}
+
+				// Restore the framing, so that the event can be sent to the client in one write
+				var framed bytes.Buffer
+				if _, err := framer.NewFrameWriter(&framed).Write(frame); err != nil {
+					klog.V(3).ErrorS(err, "error framing watch event")
+					return
+				}
+				rawBytes := framed.Bytes()
 
 				// Watch can send Status messages instead of errors.
 				// These will pass through directly to the client.
